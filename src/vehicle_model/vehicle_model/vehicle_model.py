@@ -26,9 +26,8 @@ class VehicleModel(Node):
         self.declare_parameter('cr', 200000.0)           # N/rad 后轴侧偏刚度
         self.declare_parameter('friction_coeff', 1.2)    # 轮胎附着系数 μ
         self.declare_parameter('tau_steer', 0.1)         # s 转向一阶时间常数
-        self.declare_parameter('speed_gain', 2.0)        # 1/s 速度 P 增益
         self.declare_parameter('max_accel', 3.0)         # m/s^2 最大加速度
-        self.declare_parameter('max_decel', 5.0)         # m/s^2 最大减速度
+        self.declare_parameter('max_decel', 7.5)         # m/s^2 最大减速度
         self.declare_parameter('v_kin_thresh', 1.0)      # m/s 低速回退阈值
 
         self._load_params()
@@ -44,13 +43,13 @@ class VehicleModel(Node):
         self.r = 0.0           # 横摆角速度 rad/s
         self.beta = 0.0        # 质心侧偏角 rad
         self.steer = 0.0       # 实际前轮转角 rad
-        self.cmd_speed = 0.0   # 指令速度 m/s
         self.cmd_angle = 0.0   # 指令转角 度
+        self.cmd_throttle = 0.0  # CAN 模式：-1 满制动 ~ +1 满驱动
         self._kin_mode = True  # 低速运动学 / 高速动力学（滞回）
 
-        # 订阅控制指令 (#6 /control/command)
+        # 控制指令只来自 CAN 解码结果
         self.sub = self.create_subscription(
-            Command, '/control/command', self.on_command, 50)
+            Command, '/sim/can_control_command', self.on_actuation, 50)
 
         # 发布 ground truth (#1 /sim/ground_truth)
         self.pub = self.create_publisher(
@@ -75,7 +74,6 @@ class VehicleModel(Node):
         self.cr = self.get_parameter('cr').value
         self.friction_coeff = self.get_parameter('friction_coeff').value
         self.tau_steer = self.get_parameter('tau_steer').value
-        self.speed_gain = self.get_parameter('speed_gain').value
         self.max_accel = self.get_parameter('max_accel').value
         self.max_decel = self.get_parameter('max_decel').value
         self.v_kin_thresh = self.get_parameter('v_kin_thresh').value
@@ -107,8 +105,6 @@ class VehicleModel(Node):
                 self.friction_coeff = p.value
             elif p.name == 'tau_steer':
                 self.tau_steer = p.value
-            elif p.name == 'speed_gain':
-                self.speed_gain = p.value
             elif p.name == 'max_accel':
                 self.max_accel = p.value
             elif p.name == 'max_decel':
@@ -118,23 +114,15 @@ class VehicleModel(Node):
         self._update_derived()
         return SetParametersResult(successful=True)
 
-    def on_command(self, msg: Command):
-        s = msg.speed          # m/s
-        a = msg.angle          # 度
-        s_ok = isinstance(s, (int, float)) and math.isfinite(s)
-        a_ok = isinstance(a, (int, float)) and math.isfinite(a)
-        if not s_ok:
-            self.get_logger().warn(
-                'Invalid speed=%s (not finite), keeping previous speed=%.3f m/s'
-                % (s, self.cmd_speed))
-        if not a_ok:
-            self.get_logger().warn(
-                'Invalid angle=%s (not finite), keeping previous angle=%.1f deg'
-                % (a, self.cmd_angle))
-        if not s_ok or not a_ok:
+    def on_actuation(self, msg: Command):
+        throttle = msg.throttle_brake
+        angle = msg.angle
+        if not (isinstance(throttle, (int, float)) and math.isfinite(throttle)):
             return
-        self.cmd_speed = s
-        self.cmd_angle = a
+        if not (isinstance(angle, (int, float)) and math.isfinite(angle)):
+            return
+        self.cmd_throttle = max(-1.0, min(1.0, throttle))
+        self.cmd_angle = angle
 
     def step(self):
         dt = self.dt
@@ -145,9 +133,14 @@ class VehicleModel(Node):
         self.steer = max(-self.max_steer,
                          min(self.steer, self.max_steer))
 
-        # 2. 速度跟踪（P 控制 + 加速度限幅）
-        accel = (self.cmd_speed - self.v) * self.speed_gain
-        accel = max(-self.max_decel, min(accel, self.max_accel))
+        # 2. 速度跟踪：按 CAN 开度积分
+        if self.cmd_throttle >= 0.0:
+            accel = self.cmd_throttle * self.max_accel
+        else:
+            accel = self.cmd_throttle * self.max_decel
+            # 负开度表示制动：只减速到 0，不产生倒车加速度。
+            if self.v <= 0.0:
+                accel = 0.0
 
         # 3. 运动学/动力学切换（滞回，避免阈值附近抖动）
         if abs(self.v) < self.v_kin_thresh:
@@ -187,6 +180,10 @@ class VehicleModel(Node):
             self.yaw += self.r * dt
             self.x += self.v * math.cos(self.yaw + self.beta) * dt
             self.y += self.v * math.sin(self.yaw + self.beta) * dt
+
+        # CAN 模式不模拟倒挡：制动积分不得把车速推成负值。
+        if self.v < 0.0:
+            self.v = 0.0
 
         now = self.get_clock().now().to_msg()
 

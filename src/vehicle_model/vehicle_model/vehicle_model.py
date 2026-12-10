@@ -199,8 +199,9 @@ class VehicleModel(Node):
         odom.pose.pose.orientation.y = 0.0
         odom.pose.pose.orientation.z = math.sin(self.yaw / 2.0)
         odom.pose.pose.orientation.w = math.cos(self.yaw / 2.0)
-        odom.twist.twist.linear.x = self.v
-        odom.twist.twist.linear.y = 0.0
+        # 车体系速度分量：v 是速度大小，beta 是质心侧偏角。
+        odom.twist.twist.linear.x = self.v * math.cos(self.beta)
+        odom.twist.twist.linear.y = self.v * math.sin(self.beta)
         odom.twist.twist.linear.z = 0.0
         odom.twist.twist.angular.x = 0.0
         odom.twist.twist.angular.y = 0.0
